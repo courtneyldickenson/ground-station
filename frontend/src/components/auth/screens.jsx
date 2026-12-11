@@ -37,6 +37,7 @@ import {
     DialogActions,
     DialogContent,
     DialogTitle,
+    Divider,
     FormControlLabel,
     IconButton,
     Stack,
@@ -54,7 +55,15 @@ import { APP_NAME } from '../../config/branding.jsx';
 import { useSocket } from '../common/socket.jsx';
 import { fetchLocationForUserId } from '../settings/location-slice.jsx';
 import DeferredIslandPlaceholder from '../common/deferredplaceholder.jsx';
-import { loadAuthStatus, loginUser, setupAdmin } from './auth-slice.jsx';
+import {
+    clearOidcResult,
+    loadAuthStatus,
+    refreshOidcEnabled,
+    loginUser,
+    setupAdmin,
+    startOidcSignIn,
+} from './auth-slice.jsx';
+import { useOidcErrorMessage } from './oidc-messages.jsx';
 
 // The location wizard pulls in maplibre and timezone data; only the first-run
 // setup screen needs it, so fetch it on demand instead of with the shell.
@@ -300,7 +309,26 @@ export function AdminRegistrationForm({
 export function LoginScreen() {
     const { t } = useTranslation('dashboard');
     const dispatch = useDispatch();
-    const { loadingAction, error, station } = useSelector((state) => state.auth);
+    const {
+        loadingAction,
+        error,
+        station,
+        setupRequired,
+        oidcEnabled,
+        oidcStarting,
+        oidcStartError,
+        oidcResult,
+    } = useSelector((state) => state.auth);
+    const oidcErrorMessage = useOidcErrorMessage();
+    // The backend reports the provider as enabled even before setup is done, but refuses to
+    // start a flow until then, so the button waits for setup too.
+    const showProviderButton = oidcEnabled && !setupRequired;
+    // A failed start, or a failed round trip read from the callback redirect.
+    const providerErrorCode = oidcStartError || oidcResult?.errorCode || null;
+
+    React.useEffect(() => {
+        dispatch(refreshOidcEnabled());
+    }, [dispatch]);
 
     // Keep UI protocol state aligned with backend Secure-cookie behavior.
     const isHttps = React.useMemo(() => isHttpsPage(), []);
@@ -313,6 +341,9 @@ export function LoginScreen() {
     const handleSubmit = async (event) => {
         event.preventDefault();
         setLocalError('');
+        if (providerErrorCode) {
+            dispatch(clearOidcResult());
+        }
 
         if (!username.trim() || !password) {
             setLocalError('Username and password are required.');
@@ -354,6 +385,11 @@ export function LoginScreen() {
                         {(localError || error) && (
                             <Alert severity="error">{localError || error}</Alert>
                         )}
+                        {providerErrorCode && (
+                            <Alert severity="error" data-testid="oidc-error">
+                                {oidcErrorMessage(providerErrorCode)}
+                            </Alert>
+                        )}
                         <Box component="form" onSubmit={handleSubmit}>
                             <Stack spacing={2}>
                                 <TextField
@@ -391,6 +427,23 @@ export function LoginScreen() {
                                 </Button>
                             </Stack>
                         </Box>
+                        {showProviderButton && (
+                            <>
+                                <Divider>
+                                    <Typography variant="caption" color="text.secondary">
+                                        {t('oidc.or', { defaultValue: 'or' })}
+                                    </Typography>
+                                </Divider>
+                                {/* Password sign-in above stays available as the fallback. */}
+                                <CapsButton
+                                    variant="outlined"
+                                    disabled={oidcStarting || loadingAction}
+                                    onClick={() => dispatch(startOidcSignIn({ intent: 'signin' }))}
+                                >
+                                    {t('oidc.sign_in_with_provider', { defaultValue: 'Sign in with SSO' })}
+                                </CapsButton>
+                            </>
+                        )}
                     </Stack>
                 </CardContent>
             </Card>
@@ -461,11 +514,20 @@ function SetupWizardScreen() {
         socket?.connected ? 'connected' : 'connecting'
     );
     const [reconnectAttempt, setReconnectAttempt] = React.useState(0);
+    // Once setup has completed the backend closes the wizard's socket on purpose:
+    // the remaining step, signing in, goes over HTTP.
+    const [setupCompleted, setSetupCompleted] = React.useState(false);
 
     React.useEffect(() => {
         if (!socket) return undefined;
 
         let mounted = true;
+        const handleSetupStatus = (statusPayload) => {
+            if (!mounted) return;
+            if (String(statusPayload?.state || '').toLowerCase() === 'completed') {
+                setSetupCompleted(true);
+            }
+        };
         const refreshSetupStateAndLocation = async () => {
             if (mounted) {
                 setSetupConnectionState('connected');
@@ -520,6 +582,7 @@ function SetupWizardScreen() {
             setSetupConnectionState('connecting');
         }
 
+        socket.on('setup:status', handleSetupStatus);
         socket.on('connect', refreshSetupStateAndLocation);
         socket.on('disconnect', handleDisconnect);
         socket.on('reconnect_attempt', handleReconnectAttempt);
@@ -527,6 +590,7 @@ function SetupWizardScreen() {
         socket.on('reconnect_error', handleConnectError);
         return () => {
             mounted = false;
+            socket.off('setup:status', handleSetupStatus);
             socket.off('connect', refreshSetupStateAndLocation);
             socket.off('disconnect', handleDisconnect);
             socket.off('reconnect_attempt', handleReconnectAttempt);
@@ -535,7 +599,9 @@ function SetupWizardScreen() {
         };
     }, [dispatch, socket]);
 
-    const wizardBackendReady = setupConnectionState === 'connected';
+    // The disconnect that follows a completed setup is expected, so it neither
+    // shows the overlay nor disables the wizard's last button.
+    const wizardBackendReady = setupConnectionState === 'connected' || setupCompleted;
     const showConnectionOverlay = !wizardBackendReady;
     const connectionOverlayState = (() => {
         if (setupConnectionState === 'reconnecting' && reconnectAttempt > 0) {
